@@ -209,9 +209,6 @@ async fn save_app_config(
     if new_config.relay_host.trim().is_empty() {
         return Err("Linux 中转器地址不能为空".to_string());
     }
-    if new_config.token.trim().is_empty() {
-        return Err("预共享密钥 Token 不能为空".to_string());
-    }
     let old = state.config.read().unwrap().clone();
     config::save_config(&new_config)?;
     *state.config.write().unwrap() = new_config.clone();

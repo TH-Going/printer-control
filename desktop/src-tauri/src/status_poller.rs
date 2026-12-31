@@ -538,8 +538,14 @@ pub async fn run_link_diagnostics(
                 true,
                 Some(t0.elapsed().as_millis() as u64),
                 format!(
-                    "已连通 Linux 中转器 {}:{}，Token 校验通过",
-                    cfg.relay_host, cfg.relay_port
+                    "已连通 Linux 中转器 {}:{}{}",
+                    cfg.relay_host,
+                    cfg.relay_port,
+                    if cfg.token.trim().is_empty() {
+                        ""
+                    } else {
+                        "，密钥校验通过"
+                    }
                 ),
             ),
             Err(e) => (false, None, e),

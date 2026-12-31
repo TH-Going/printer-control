@@ -290,6 +290,7 @@ export const App: React.FC = () => {
       const merged: AppConfig = {
         ...(data?.config ?? values),
         ...values,
+        token: (values.token ?? '').trim(),
         github_proxy: (values.github_proxy ?? '').trim(),
       };
       const saved = await desktopApi.saveConfig(merged);
@@ -952,8 +953,8 @@ export const App: React.FC = () => {
                         </Form.Item>
                       </Col>
                     </Row>
-                    <Form.Item name="token" label="密钥 Token" rules={[{ required: true }]}>
-                      <Input.Password />
+                    <Form.Item name="token" label="密钥 Token（选填）">
+                      <Input.Password placeholder="服务端开启免密时留空即可" allowClear />
                     </Form.Item>
                     <Row gutter={8}>
                       <Col span={12}>

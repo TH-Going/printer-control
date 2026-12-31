@@ -178,9 +178,7 @@ impl ServerConfig {
             }
         }
 
-        if cfg.token.trim().is_empty() {
-            return Err("必须设置预共享密钥 RELAY_TOKEN 或 --token（防止内网未授权盗打）".to_string());
-        }
+        cfg.token = cfg.token.trim().to_string();
         if cfg.printer_ip.parse::<IpAddr>().is_err() {
             return Err(format!("无效的 PRINTER_IP: {}", cfg.printer_ip));
         }
@@ -200,7 +198,7 @@ fn print_usage() {
          选项:\n  \
          -c, --config <PATH>        TOML 配置文件路径 (环境变量: RELAY_CONFIG)\n  \
          --listen <ADDR:PORT>       监听地址 (默认: 0.0.0.0:19199, 环境变量: RELAY_LISTEN)\n  \
-         --token <SECRET>           预共享密钥 (必填, 环境变量: RELAY_TOKEN)\n  \
+         --token <SECRET>           可选：预共享密钥 (留空为局域网免密模式, 环境变量: RELAY_TOKEN)\n  \
          --printer-ip <IP>          目标打印机 IP (默认: 192.168.0.221, 环境变量: PRINTER_IP)\n  \
          --print-port <PORT>        打印机 Raw 端口 (默认: 9100, 环境变量: PRINTER_PRINT_PORT)\n  \
          --http-port <PORT>         打印机 Web 状态端口 (默认: 80, 环境变量: PRINTER_HTTP_PORT)\n  \
@@ -328,7 +326,9 @@ async fn handle_client(mut client: TcpStream, peer: SocketAddr, state: Arc<Relay
         }
     };
 
-    if !constant_time_eq(req.token.as_bytes(), state.config.token.as_bytes()) {
+    if !state.config.token.is_empty()
+        && !constant_time_eq(req.token.as_bytes(), state.config.token.as_bytes())
+    {
         eprintln!("[warn] {peer} unauthorized token");
         let _ = write_handshake_status(&mut client, HandshakeStatus::Unauthorized).await;
         return;
@@ -512,12 +512,13 @@ pub async fn run_server(listener: TcpListener, config: ServerConfig) -> Result<(
     let state = Arc::new(RelayState::new(config)?);
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!(
-        "[printer-relay-server] listening on {} -> printer {}:{} (http :{}, bind_src={:?}, win_driver={})",
+        "[printer-relay-server] listening on {} -> printer {}:{} (http :{}, bind_src={:?}, auth={}, win_driver={})",
         local_addr,
         state.config.printer_ip,
         state.config.print_port,
         state.config.http_port,
         state.config.bind_source_ip,
+        if state.config.token.is_empty() { "open" } else { "token" },
         state.has_windows_driver()
     );
 
@@ -743,5 +744,48 @@ mod tests {
         assert_eq!(received, payload);
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[tokio::test]
+    async fn allows_open_mode_when_server_token_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = ServerConfig {
+            listen: addr.to_string(),
+            token: String::new(),
+            printer_ip: "127.0.0.1".to_string(),
+            print_port: 1,
+            http_port: 1,
+            bind_source_ip: None,
+            connect_timeout_ms: 2000,
+            windows_driver_zip: None,
+        };
+        let state = Arc::new(RelayState::new(cfg).unwrap());
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, peer)) = listener.accept().await {
+                    let st = state.clone();
+                    tokio::spawn(handle_client(stream, peer, st));
+                }
+            }
+        });
+
+        let mut c_empty = TcpStream::connect(addr).await.unwrap();
+        write_handshake_request(&mut c_empty, Channel::Ping, "")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_handshake_status(&mut c_empty).await.unwrap(),
+            HandshakeStatus::Ok
+        );
+
+        let mut c_legacy = TcpStream::connect(addr).await.unwrap();
+        write_handshake_request(&mut c_legacy, Channel::Ping, "any-old-token")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_handshake_status(&mut c_legacy).await.unwrap(),
+            HandshakeStatus::Ok
+        );
     }
 }

@@ -769,7 +769,7 @@ pub async fn fetch_windows_driver_zip(
         use tokio::time::timeout;
 
         const MAX_DRIVER_BYTES: u64 = 256 * 1024 * 1024;
-        if cfg.relay_host.trim().is_empty() || cfg.token.trim().is_empty() {
+        if cfg.relay_host.trim().is_empty() {
             return Ok(None);
         }
 
@@ -837,6 +837,43 @@ pub async fn fetch_windows_driver_zip(
             .map_err(|e| format!("保存临时驱动文件失败: {e}"))?;
         Ok(Some(out_path))
     }
+}
+
+/// Build `lpadmin` arguments for macOS CUPS setup (cross-platform pure helper for unit testing).
+pub fn build_macos_lpadmin_args(
+    queue_name: &str,
+    uri: &str,
+    display_desc: &str,
+    model_id: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        queue_name.to_string(),
+        "-E".to_string(),
+        "-v".to_string(),
+        uri.to_string(),
+        "-D".to_string(),
+        display_desc.to_string(),
+        "-m".to_string(),
+        model_id.to_string(),
+        "-o".to_string(),
+        "printer-is-shared=false".to_string(),
+        "-o".to_string(),
+        "PageSize=A4".to_string(),
+    ];
+    // Generic PCL (`generpcl.ppd`) ships with Installable Option1 (Duplexer) defaulted to False,
+    // Letter media, and 300dpi. Enable Duplexer + 600dpi so macOS print dialog shows Two-Sided.
+    if model_id.contains("generpcl.ppd") {
+        args.extend([
+            "-o".to_string(),
+            "Option1=True".to_string(),
+            "-o".to_string(),
+            "Resolution=600dpi".to_string(),
+            "-o".to_string(),
+            "Duplex=None".to_string(),
+        ]);
+    }
+    args
 }
 
 /// Fully automatic one-click printer setup on Windows & macOS:
@@ -969,23 +1006,10 @@ pub fn one_click_auto_setup(
 
         let uri = format!("socket://127.0.0.1:{local_port}");
         let display_desc = "Brother DCP-7195DW (远程)";
+        let lp_args = build_macos_lpadmin_args(&queue_name, &uri, display_desc, &model_id);
 
         // Try direct lpadmin first (succeeds without prompt for macOS admin users in _lpadmin)
-        let direct = Command::new("lpadmin")
-            .args([
-                "-p",
-                &queue_name,
-                "-E",
-                "-v",
-                &uri,
-                "-D",
-                display_desc,
-                "-m",
-                &model_id,
-                "-o",
-                "printer-is-shared=false",
-            ])
-            .output();
+        let direct = Command::new("lpadmin").args(&lp_args).output();
 
         let ok = match direct {
             Ok(o) if o.status.success() => true,
@@ -995,8 +1019,13 @@ pub fn one_click_auto_setup(
         if !ok {
             #[cfg(target_os = "macos")]
             {
+                let quoted_args = lp_args
+                    .iter()
+                    .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let shell_cmd = format!(
-                    "lpadmin -p '{queue_name}' -E -v '{uri}' -D '{display_desc}' -m '{model_id}' -o printer-is-shared=false && cupsaccept '{queue_name}' && cupsenable '{queue_name}'"
+                    "lpadmin {quoted_args} && cupsaccept '{queue_name}' && cupsenable '{queue_name}'"
                 );
                 imp::run_macos_admin_shell(&shell_cmd)?;
             }
@@ -1218,5 +1247,28 @@ active  alice   42      2026 年度合同.pdf                184320 bytes
         assert!(printers[0].is_relay_port);
         assert_eq!(printers[0].job_count, 1);
         assert!(!printers[0].is_paused);
+    }
+
+    #[test]
+    fn enables_duplexer_and_a4_for_macos_generic_pcl() {
+        let generic = build_macos_lpadmin_args(
+            "Brother_DCP7195DW_Remote",
+            "socket://127.0.0.1:19100",
+            "Brother DCP-7195DW (远程)",
+            "drv:///sample.drv/generpcl.ppd",
+        );
+        assert!(generic.contains(&"Option1=True".to_string()));
+        assert!(generic.contains(&"PageSize=A4".to_string()));
+        assert!(generic.contains(&"Resolution=600dpi".to_string()));
+        assert!(generic.contains(&"Duplex=None".to_string()));
+
+        let vendor = build_macos_lpadmin_args(
+            "Brother_DCP7195DW_Remote",
+            "socket://127.0.0.1:19100",
+            "Brother DCP-7195DW (远程)",
+            "Library/Printers/PPDs/Contents/Resources/Brother DCP-7195DW CUPS.gz",
+        );
+        assert!(!vendor.contains(&"Option1=True".to_string()));
+        assert!(vendor.contains(&"PageSize=A4".to_string()));
     }
 }
