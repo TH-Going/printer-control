@@ -1,0 +1,12 @@
+# 预置默认配置模板：复制为 defaults.toml 并填入真实 Linux 地址与密钥后再执行 npm run tauri build
+relay_host = "192.168.1.168"
+relay_port = 19199
+token = "change-me-to-your-secret-token"
+local_print_port = 19100
+local_http_port = 18080
+printer_name = "Brother DCP-7195DW (远程)"
+poll_interval_secs = 5
+minimize_to_tray = true
+auto_pause_when_busy = false
+# 可选：国内 GitHub 更新包下载加速前缀，例如 "https://gh-proxy.com/"，留空直连
+github_proxy = ""

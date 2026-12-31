@@ -1,0 +1,21 @@
+# 本地 Linux 极简打印中转器配置文件示例
+# 部署位置建议：/etc/printer-relay.toml（权限 chmod 600）
+
+# 中转器对外监听地址（仅开这 1 个 TCP 端口）
+listen = "0.0.0.0:19199"
+
+# 预共享密钥（请务必改成你自己的随机强密钥，Windows 端填同一个值即可免登录直连）
+token = "change-me-to-your-secret-token"
+
+# 目标网络打印机地址与端口（Brother DCP-7195DW）
+printer_ip = "192.168.0.221"
+print_port = 9100
+http_port = 80
+
+# 方案 B：不改动打印机错误网关时，显式绑定同段空闲辅助 IP 作为出站源 IP
+# 宿主机网卡需先挂好该辅助 IP（参见 deploy/printer-relay.service）
+# 若未来已修正打印机掩码与网关，可将此项留空或删除
+bind_source_ip = "192.168.0.252"
+
+# 连接上游打印机超时（毫秒）
+connect_timeout_ms = 5000

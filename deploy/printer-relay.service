@@ -1,0 +1,18 @@
+[Unit]
+Description=Printer Control Ultra-Light Rust Relay Server (PCR1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 方案 B：启动前确保网卡挂有不冲突的 192.168.0.x 辅助 IP，停止后自动清理（不改宿主机主 IP 和路由表）
+# 请根据实际网卡名（如 enp4s0）和空闲 IP 调整
+ExecStartPre=/sbin/ip addr replace 192.168.0.252/23 dev enp4s0
+ExecStart=/usr/local/bin/printer-relay-server --config /etc/printer-relay.toml
+ExecStopPost=-/sbin/ip addr del 192.168.0.252/23 dev enp4s0
+Restart=always
+RestartSec=3
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
