@@ -5,8 +5,7 @@
     "resources": {
       "resources/defaults.toml": "resources/defaults.toml",
       "resources/setup-printer.ps1": "resources/setup-printer.ps1",
-      "resources/remove-printer.ps1": "resources/remove-printer.ps1",
-      "resources/driver/": "resources/driver/"
+      "resources/remove-printer.ps1": "resources/remove-printer.ps1"
     },
     "windows": {
       "nsis": {

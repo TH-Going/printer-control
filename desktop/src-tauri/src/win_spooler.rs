@@ -749,15 +749,106 @@ fn encode_ps_utf16le_base64(script: &str) -> String {
     out
 }
 
+/// Fetch hosted Windows Brother signed driver zip from the Linux relay server over PCR1 channel 0x05.
+/// Returns `Ok(None)` if the relay server does not host a driver zip, or on non-Windows platforms.
+pub async fn fetch_windows_driver_zip(
+    cfg: &crate::config::AppConfig,
+) -> Result<Option<std::path::PathBuf>, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = cfg;
+        Ok(None)
+    }
+
+    #[cfg(windows)]
+    {
+        use protocol::{read_handshake_status, write_handshake_request, Channel, HandshakeStatus};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        use tokio::time::timeout;
+
+        const MAX_DRIVER_BYTES: u64 = 256 * 1024 * 1024;
+        if cfg.relay_host.trim().is_empty() || cfg.token.trim().is_empty() {
+            return Ok(None);
+        }
+
+        let addr = format!("{}:{}", cfg.relay_host.trim(), cfg.relay_port);
+        let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(&addr))
+            .await
+            .map_err(|_| format!("连接 Linux 中转器 {addr} 拉取驱动超时"))?
+            .map_err(|e| format!("连接 Linux 中转器 {addr} 失败: {e}"))?;
+        let _ = stream.set_nodelay(true);
+
+        timeout(
+            Duration::from_secs(5),
+            write_handshake_request(&mut stream, Channel::WindowsDriver, &cfg.token),
+        )
+        .await
+        .map_err(|_| "驱动通道握手超时".to_string())?
+        .map_err(|e| format!("驱动通道握手失败: {e}"))?;
+
+        let status = timeout(Duration::from_secs(5), read_handshake_status(&mut stream))
+            .await
+            .map_err(|_| "等待 Linux 驱动响应超时".to_string())?
+            .map_err(|e| format!("读取驱动通道状态失败: {e}"))?;
+
+        match status {
+            HandshakeStatus::Ok => {}
+            HandshakeStatus::NotFound => return Ok(None),
+            other => return Err(other.message().to_string()),
+        }
+
+        let mut len_buf = [0u8; 8];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut len_buf))
+            .await
+            .map_err(|_| "读取驱动包大小超时".to_string())?
+            .map_err(|e| format!("读取驱动包大小失败: {e}"))?;
+        let expected_len = u64::from_be_bytes(len_buf);
+        if expected_len == 0 || expected_len > MAX_DRIVER_BYTES {
+            return Err(format!("驱动包大小异常 ({expected_len} 字节)"));
+        }
+
+        let out_path = std::env::temp_dir().join("printer-relay-driver-win.zip");
+        let _ = tokio::fs::remove_file(&out_path).await;
+        let mut file = tokio::fs::File::create(&out_path)
+            .await
+            .map_err(|e| format!("创建临时驱动文件失败: {e}"))?;
+
+        let mut remaining = expected_len;
+        let mut buf = [0u8; 64 * 1024];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = timeout(Duration::from_secs(30), stream.read(&mut buf[..to_read]))
+                .await
+                .map_err(|_| "下载驱动包超时".to_string())?
+                .map_err(|e| format!("接收驱动包中断: {e}"))?;
+            if n == 0 {
+                let _ = tokio::fs::remove_file(&out_path).await;
+                return Err("驱动包传输提前中断，请重试".to_string());
+            }
+            file.write_all(&buf[..n])
+                .await
+                .map_err(|e| format!("写入临时驱动文件失败: {e}"))?;
+            remaining -= n as u64;
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("保存临时驱动文件失败: {e}"))?;
+        Ok(Some(out_path))
+    }
+}
+
 /// Fully automatic one-click printer setup on Windows & macOS:
-/// - Windows: imports bundled Brother signed INF (or falls back to Microsoft PCL6 Class Driver),
-///   creates SNMP-disabled 127.0.0.1:<port> port, and registers the printer.
+/// - Windows: installs Brother signed INF (from driver_zip fetched from Linux relay or local resources),
+///   falls back to Microsoft PCL6 Class Driver, creates SNMP-disabled 127.0.0.1:<port> port, and registers the printer.
 /// - macOS: detects Brother CUPS driver if installed or uses built-in Generic PCL (`generpcl.ppd`),
 ///   and registers `socket://127.0.0.1:<port>` via `lpadmin` (auto-elevating via Touch ID/password if needed).
 pub fn one_click_auto_setup(
     local_port: u16,
     printer_name: &str,
     resources_dir: Option<&std::path::Path>,
+    driver_zip: Option<&std::path::Path>,
 ) -> Result<String, String> {
     #[cfg(windows)]
     {
@@ -774,6 +865,9 @@ pub fn one_click_auto_setup(
         let log_path = std::env::temp_dir().join("printer-relay-setup.log");
         let _ = std::fs::remove_file(&log_path);
         let safe_log = log_path.display().to_string().replace('\'', "''");
+        let zip_arg = driver_zip
+            .map(|p| format!(" -DriverZip '{}'", p.display().to_string().replace('\'', "''")))
+            .unwrap_or_default();
 
         let inner_script = if let Some(res_dir) = resources_dir {
             let script_path = res_dir.join("setup-printer.ps1");
@@ -781,7 +875,7 @@ pub fn one_click_auto_setup(
                 let s_path = script_path.display().to_string().replace('\'', "''");
                 let r_dir = res_dir.display().to_string().replace('\'', "''");
                 format!(
-                    "& '{s_path}' -LocalPort {local_port} -PrinterName '{safe_printer}' -ResourceDir '{r_dir}' -LogFile '{safe_log}'; exit $LASTEXITCODE"
+                    "& '{s_path}' -LocalPort {local_port} -PrinterName '{safe_printer}' -ResourceDir '{r_dir}'{zip_arg} -LogFile '{safe_log}'; exit $LASTEXITCODE"
                 )
             } else {
                 build_inline_pcl6_setup_script(local_port, &safe_printer, &safe_log)
@@ -840,7 +934,7 @@ pub fn one_click_auto_setup(
     }
     #[cfg(not(windows))]
     {
-        let _ = resources_dir;
+        let _ = (resources_dir, driver_zip);
         let queue_name = if !printer_name.trim().is_empty()
             && printer_name
                 .trim()
@@ -1001,7 +1095,7 @@ pub fn setup_local_tcp_port(
     #[cfg(not(windows))]
     {
         let _ = driver_name;
-        one_click_auto_setup(local_port, printer_name.unwrap_or(""), None)
+        one_click_auto_setup(local_port, printer_name.unwrap_or(""), None, None)
     }
 }
 

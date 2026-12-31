@@ -54,6 +54,7 @@ export interface RelayTelemetry {
   active_print_bytes: number;
   total_print_sessions: number;
   uptime_secs: number;
+  has_windows_driver?: boolean;
 }
 
 export interface PrinterDeviceInfo {

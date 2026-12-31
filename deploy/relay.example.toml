@@ -19,3 +19,6 @@ bind_source_ip = "192.168.0.252"
 
 # 连接上游打印机超时（毫秒）
 connect_timeout_ms = 5000
+
+# 可选：托管给 Windows 客户端按需拉取的 Brother 原厂驱动 ZIP（通过现有 19199 单端口流式下发）
+# windows_driver_zip = "/var/lib/printer-relay/brother-dcp7195dw-win.zip"

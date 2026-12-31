@@ -19,6 +19,8 @@ pub enum Channel {
     Ping = 0x03,
     /// Query lightweight in-memory relay telemetry (JSON response).
     RelayInfo = 0x04,
+    /// Stream hosted Windows signed driver zip directly from Linux relay host.
+    WindowsDriver = 0x05,
 }
 
 impl Channel {
@@ -28,6 +30,7 @@ impl Channel {
             0x02 => Some(Self::Http),
             0x03 => Some(Self::Ping),
             0x04 => Some(Self::RelayInfo),
+            0x05 => Some(Self::WindowsDriver),
             _ => None,
         }
     }
@@ -42,6 +45,7 @@ pub enum HandshakeStatus {
     UpstreamUnreachable = 0x02,
     BadRequest = 0x03,
     Busy = 0x04,
+    NotFound = 0x05,
 }
 
 impl HandshakeStatus {
@@ -52,6 +56,7 @@ impl HandshakeStatus {
             0x02 => Some(Self::UpstreamUnreachable),
             0x03 => Some(Self::BadRequest),
             0x04 => Some(Self::Busy),
+            0x05 => Some(Self::NotFound),
             _ => None,
         }
     }
@@ -63,6 +68,7 @@ impl HandshakeStatus {
             Self::UpstreamUnreachable => "Linux 中转器无法连接目标打印机端口",
             Self::BadRequest => "协议握手格式无效",
             Self::Busy => "打印中转通道正忙",
+            Self::NotFound => "Linux 中转器未托管对应的驱动包",
         }
     }
 }
@@ -85,6 +91,8 @@ pub struct RelayTelemetry {
     pub active_print_bytes: u64,
     pub total_print_sessions: u64,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub has_windows_driver: bool,
 }
 
 /// Constant-time byte slice comparison to avoid timing leaks on token checks.

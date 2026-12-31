@@ -23,7 +23,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Prepare bundled resources
+      - name: Prepare bundled defaults.toml
         shell: pwsh
         env:
           RELAY_DEFAULTS_TOML: ${{ secrets.RELAY_DEFAULTS_TOML }}
@@ -32,10 +32,6 @@ jobs:
             Set-Content -Path "desktop/src-tauri/resources/defaults.toml" -Value $env:RELAY_DEFAULTS_TOML -Encoding UTF8
           } else {
             Copy-Item "desktop/src-tauri/resources/defaults.example.toml" "desktop/src-tauri/resources/defaults.toml" -Force
-          }
-          New-Item -ItemType Directory -Force -Path "desktop/src-tauri/resources/driver" | Out-Null
-          if (-not (Get-ChildItem -Path "desktop/src-tauri/resources/driver" -ErrorAction SilentlyContinue)) {
-            Set-Content -Path "desktop/src-tauri/resources/driver/README.txt" -Value "Optional Brother INF driver folder; falls back to installed driver or Microsoft PCL6 Class Driver if empty." -Encoding UTF8
           }
 
       - name: Install frontend dependencies

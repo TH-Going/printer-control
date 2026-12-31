@@ -16,6 +16,7 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_DRIVER_ZIP_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -27,6 +28,8 @@ pub struct ServerConfig {
     pub http_port: u16,
     pub bind_source_ip: Option<String>,
     pub connect_timeout_ms: u64,
+    /// Optional path to hosted Windows driver zip (streamed on demand over PCR1 channel 0x05).
+    pub windows_driver_zip: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -39,6 +42,7 @@ impl Default for ServerConfig {
             http_port: 80,
             bind_source_ip: None,
             connect_timeout_ms: 5000,
+            windows_driver_zip: None,
         }
     }
 }
@@ -110,6 +114,14 @@ impl ServerConfig {
                 cfg.connect_timeout_ms = ms.max(500);
             }
         }
+        if let Ok(v) = env::var("WINDOWS_DRIVER_ZIP") {
+            let trimmed = v.trim();
+            cfg.windows_driver_zip = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
 
         // CLI flag overrides
         let mut i = 0;
@@ -151,6 +163,15 @@ impl ServerConfig {
                     };
                     i += 2;
                 }
+                "--windows-driver-zip" if i + 1 < args.len() => {
+                    let v = args[i + 1].trim();
+                    cfg.windows_driver_zip = if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                    i += 2;
+                }
                 other => {
                     return Err(format!("未知参数: {other}（使用 --help 查看说明）"));
                 }
@@ -183,7 +204,8 @@ fn print_usage() {
          --printer-ip <IP>          目标打印机 IP (默认: 192.168.0.221, 环境变量: PRINTER_IP)\n  \
          --print-port <PORT>        打印机 Raw 端口 (默认: 9100, 环境变量: PRINTER_PRINT_PORT)\n  \
          --http-port <PORT>         打印机 Web 状态端口 (默认: 80, 环境变量: PRINTER_HTTP_PORT)\n  \
-         --bind-source-ip <IP>      可选：显式绑定的出站源 IP (方案 B, 如 192.168.0.252, 环境变量: BIND_SOURCE_IP)\n"
+         --bind-source-ip <IP>      可选：显式绑定的出站源 IP (方案 B, 如 192.168.0.252, 环境变量: BIND_SOURCE_IP)\n  \
+         --windows-driver-zip <PATH> 可选：托管给 Windows 客户端按需拉取的原厂驱动 ZIP (环境变量: WINDOWS_DRIVER_ZIP)\n"
     );
 }
 
@@ -221,6 +243,16 @@ impl RelayState {
         })
     }
 
+    fn has_windows_driver(&self) -> bool {
+        self.config
+            .windows_driver_zip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| std::path::Path::new(p).is_file())
+            .unwrap_or(false)
+    }
+
     fn telemetry(&self) -> RelayTelemetry {
         RelayTelemetry {
             printer_ip: self.config.printer_ip.clone(),
@@ -231,6 +263,7 @@ impl RelayState {
             active_print_bytes: self.active_print_bytes.load(Ordering::Relaxed),
             total_print_sessions: self.total_print_sessions.load(Ordering::Relaxed),
             uptime_secs: self.started_at.elapsed().as_secs(),
+            has_windows_driver: self.has_windows_driver(),
         }
     }
 }
@@ -370,6 +403,57 @@ async fn handle_client(mut client: TcpStream, peer: SocketAddr, state: Arc<Relay
 
             let _ = proxy_with_byte_counter(client, upstream, None).await;
         }
+        Channel::WindowsDriver => {
+            let Some(path) = state
+                .config
+                .windows_driver_zip
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                let _ = write_handshake_status(&mut client, HandshakeStatus::NotFound).await;
+                return;
+            };
+
+            let mut file = match tokio::fs::File::open(path).await {
+                Ok(f) => f,
+                Err(err) => {
+                    eprintln!("[warn] {peer} windows driver zip unavailable ({path}): {err}");
+                    let _ = write_handshake_status(&mut client, HandshakeStatus::NotFound).await;
+                    return;
+                }
+            };
+
+            let file_len = match file.metadata().await {
+                Ok(meta) if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_DRIVER_ZIP_BYTES => {
+                    meta.len()
+                }
+                _ => {
+                    let _ = write_handshake_status(&mut client, HandshakeStatus::NotFound).await;
+                    return;
+                }
+            };
+
+            if write_handshake_status(&mut client, HandshakeStatus::Ok)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if client.write_all(&file_len.to_be_bytes()).await.is_err() {
+                return;
+            }
+            match tokio::io::copy(&mut file, &mut client).await {
+                Ok(sent) => {
+                    let _ = client.flush().await;
+                    let _ = client.shutdown().await;
+                    eprintln!("[info] {peer} <- streamed windows driver zip ({sent} bytes)");
+                }
+                Err(err) => {
+                    eprintln!("[warn] {peer} driver stream interrupted: {err}");
+                }
+            }
+        }
     }
 }
 
@@ -428,12 +512,13 @@ pub async fn run_server(listener: TcpListener, config: ServerConfig) -> Result<(
     let state = Arc::new(RelayState::new(config)?);
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!(
-        "[printer-relay-server] listening on {} -> printer {}:{} (http :{}, bind_src={:?})",
+        "[printer-relay-server] listening on {} -> printer {}:{} (http :{}, bind_src={:?}, win_driver={})",
         local_addr,
         state.config.printer_ip,
         state.config.print_port,
         state.config.http_port,
-        state.config.bind_source_ip
+        state.config.bind_source_ip,
+        state.has_windows_driver()
     );
 
     loop {
@@ -490,7 +575,11 @@ mod tests {
     use super::*;
     use protocol::{read_handshake_status, write_handshake_request};
 
-    async fn spawn_test_server(print_port: u16, http_port: u16) -> SocketAddr {
+    async fn spawn_test_server(
+        print_port: u16,
+        http_port: u16,
+        windows_driver_zip: Option<String>,
+    ) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cfg = ServerConfig {
@@ -501,6 +590,7 @@ mod tests {
             http_port,
             bind_source_ip: None,
             connect_timeout_ms: 2000,
+            windows_driver_zip,
         };
         let state = Arc::new(RelayState::new(cfg).unwrap());
         tokio::spawn(async move {
@@ -516,7 +606,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_wrong_token_and_allows_ping() {
-        let addr = spawn_test_server(1, 1).await;
+        let addr = spawn_test_server(1, 1, None).await;
 
         let mut bad = TcpStream::connect(addr).await.unwrap();
         write_handshake_request(&mut bad, Channel::Ping, "wrong")
@@ -564,7 +654,7 @@ mod tests {
             let _ = s.shutdown().await;
         });
 
-        let relay_addr = spawn_test_server(print_port, http_port).await;
+        let relay_addr = spawn_test_server(print_port, http_port, None).await;
 
         // 1. Print channel
         let mut pc = TcpStream::connect(relay_addr).await.unwrap();
@@ -614,5 +704,44 @@ mod tests {
         let info: RelayTelemetry = serde_json::from_slice(&json_b).unwrap();
         assert_eq!(info.total_print_sessions, 1);
         assert_eq!(info.active_print_sessions, 0);
+        assert!(!info.has_windows_driver);
+    }
+
+    #[tokio::test]
+    async fn serves_windows_driver_zip_over_pcr1() {
+        // 1. Without configured driver -> NotFound
+        let addr_none = spawn_test_server(1, 1, None).await;
+        let mut c0 = TcpStream::connect(addr_none).await.unwrap();
+        write_handshake_request(&mut c0, Channel::WindowsDriver, "test-secret-token")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_handshake_status(&mut c0).await.unwrap(),
+            HandshakeStatus::NotFound
+        );
+
+        // 2. With temp driver zip -> streams exact length + bytes
+        let tmp_path = std::env::temp_dir().join("pcr1-test-driver.zip");
+        let payload = b"PK\x03\x04dummy-brother-driver-archive-payload";
+        std::fs::write(&tmp_path, payload).unwrap();
+
+        let addr_ok = spawn_test_server(1, 1, Some(tmp_path.display().to_string())).await;
+        let mut c1 = TcpStream::connect(addr_ok).await.unwrap();
+        write_handshake_request(&mut c1, Channel::WindowsDriver, "test-secret-token")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_handshake_status(&mut c1).await.unwrap(),
+            HandshakeStatus::Ok
+        );
+        let mut len_buf = [0u8; 8];
+        c1.read_exact(&mut len_buf).await.unwrap();
+        let declared_len = u64::from_be_bytes(len_buf) as usize;
+        assert_eq!(declared_len, payload.len());
+        let mut received = Vec::new();
+        c1.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, payload);
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

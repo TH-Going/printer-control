@@ -310,8 +310,8 @@ async fn one_click_setup_printer(
     printer_name: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let (port, target_name, res_dir) = {
-        let cfg = state.config.read().unwrap();
+    let (cfg_snapshot, target_name, res_dir) = {
+        let cfg = state.config.read().unwrap().clone();
         let target = printer_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -323,12 +323,48 @@ async fn one_click_setup_printer(
                 }
             });
         let res = state.resources_dir.read().unwrap().clone();
-        (cfg.local_print_port, target, res)
+        (cfg, target, res)
     };
 
+    // On Windows, if Brother official driver is not yet installed locally, pull signed driver zip from Linux relay on demand
+    let driver_zip: Option<std::path::PathBuf> = {
+        #[cfg(windows)]
+        {
+            let already_installed = tokio::task::spawn_blocking(|| {
+                win_spooler::list_installed_drivers()
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case("Brother DCP-7195DW Printer"))
+            })
+            .await
+            .unwrap_or(false);
+
+            if already_installed {
+                None
+            } else {
+                match win_spooler::fetch_windows_driver_zip(&cfg_snapshot).await {
+                    Ok(path) => path,
+                    Err(err) => {
+                        eprintln!("[warn] fetch windows driver from Linux relay failed, falling back: {err}");
+                        None
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    };
+
+    let port = cfg_snapshot.local_print_port;
     let target_clone = target_name.clone();
     let msg = tokio::task::spawn_blocking(move || {
-        win_spooler::one_click_auto_setup(port, &target_clone, res_dir.as_deref())
+        win_spooler::one_click_auto_setup(
+            port,
+            &target_clone,
+            res_dir.as_deref(),
+            driver_zip.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
