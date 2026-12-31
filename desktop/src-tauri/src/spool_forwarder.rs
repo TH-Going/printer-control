@@ -231,7 +231,7 @@ impl ForwarderRuntime {
         let bytes_counter = &self.active_bytes;
         let l2r = async {
             let mut total = 0u64;
-            let mut buf = [0u8; 16 * 1024];
+            let mut buf = vec![0u8; 16 * 1024];
             loop {
                 match lr.read(&mut buf).await {
                     Ok(0) => break,
@@ -250,7 +250,7 @@ impl ForwarderRuntime {
         };
 
         let r2l = async {
-            let mut buf = [0u8; 8 * 1024];
+            let mut buf = vec![0u8; 8 * 1024];
             loop {
                 match rr.read(&mut buf).await {
                     Ok(0) => break,

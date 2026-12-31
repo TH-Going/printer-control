@@ -816,7 +816,7 @@ pub async fn fetch_windows_driver_zip(
             .map_err(|e| format!("创建临时驱动文件失败: {e}"))?;
 
         let mut remaining = expected_len;
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
             let n = timeout(Duration::from_secs(30), stream.read(&mut buf[..to_read]))
@@ -839,35 +839,16 @@ pub async fn fetch_windows_driver_zip(
     }
 }
 
-/// Build `lpadmin` arguments for macOS native AirPrint / IPP Everywhere setup (`-m everywhere`).
-pub fn build_macos_ipp_lpadmin_args(
-    queue_name: &str,
-    local_ipp_port: u16,
-    display_desc: &str,
-) -> Vec<String> {
-    vec![
-        "-p".to_string(),
-        queue_name.to_string(),
-        "-E".to_string(),
-        "-v".to_string(),
-        format!("ipp://127.0.0.1:{local_ipp_port}/ipp/print"),
-        "-D".to_string(),
-        display_desc.to_string(),
-        "-m".to_string(),
-        "everywhere".to_string(),
-        "-o".to_string(),
-        "printer-is-shared=false".to_string(),
-    ]
-}
-
-/// Build `lpadmin` arguments for macOS fallback CUPS setup over raw socket 9100.
+/// Build `lpadmin` arguments for macOS CUPS setup over reliable raw socket 9100.
+/// Uses `-P <ppd>` when a bundled duplex-enabled PPD is available, otherwise falls back to `-m <model_id>`.
 pub fn build_macos_lpadmin_args(
     queue_name: &str,
     uri: &str,
     display_desc: &str,
-    model_id: &str,
+    ppd_file: Option<&std::path::Path>,
+    fallback_model_id: &str,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-p".to_string(),
         queue_name.to_string(),
         "-E".to_string(),
@@ -875,19 +856,29 @@ pub fn build_macos_lpadmin_args(
         uri.to_string(),
         "-D".to_string(),
         display_desc.to_string(),
-        "-m".to_string(),
-        model_id.to_string(),
+    ];
+    if let Some(ppd) = ppd_file {
+        args.push("-P".to_string());
+        args.push(ppd.to_string_lossy().into_owned());
+    } else {
+        args.push("-m".to_string());
+        args.push(fallback_model_id.to_string());
+    }
+    args.extend([
         "-o".to_string(),
         "printer-is-shared=false".to_string(),
-    ]
+        "-o".to_string(),
+        "PageSize=A4".to_string(),
+    ]);
+    args
 }
 
 /// Fully automatic one-click printer setup on Windows & macOS:
 /// - Windows: installs Brother signed INF (from driver_zip fetched from Linux relay or local resources),
 ///   falls back to Microsoft PCL6 Class Driver, creates SNMP-disabled 127.0.0.1:<port> port, and registers the printer.
-/// - macOS: removes any stale PPD cache and registers native AirPrint / IPP Everywhere
-///   (`ipp://127.0.0.1:<ipp_port>/ipp/print -m everywhere`) for full hardware duplex & A4 support,
-///   automatically falling back to socket://127.0.0.1:<port> with two-step Option1=True if IPP is unreachable.
+/// - macOS: clears any stale/stuck queue and registers reliable `socket://127.0.0.1:<port>` (Raw 9100)
+///   with either installed Brother official CUPS driver or our bundled unlocked duplex PPD
+///   (`brother-dcp7195dw-pcl.ppd`: native Two-Sided UI + A4 + 600dpi via built-in `rastertohp`).
 pub fn one_click_auto_setup(
     local_port: u16,
     local_ipp_port: u16,
@@ -980,7 +971,7 @@ pub fn one_click_auto_setup(
     }
     #[cfg(not(windows))]
     {
-        let _ = (resources_dir, driver_zip);
+        let _ = (local_ipp_port, driver_zip);
         let queue_name = if !printer_name.trim().is_empty()
             && printer_name
                 .trim()
@@ -992,8 +983,9 @@ pub fn one_click_auto_setup(
             crate::config::DEFAULT_PRINTER_NAME.to_string()
         };
 
-        // Pick best installed CUPS model: prefer Brother 7195DW / L2550 / Brother -> built-in Generic PCL
-        let mut model_id = "drv:///sample.drv/generpcl.ppd".to_string();
+        // Prefer installed Brother official CUPS model if user already installed it;
+        // otherwise use our bundled unlocked duplex PPD (brother-dcp7195dw-pcl.ppd) over reliable Raw 9100.
+        let mut vendor_model: Option<String> = None;
         if let Ok(out) = Command::new("lpinfo").env("LC_ALL", "C").args(["-m"]).output() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let lines: Vec<(&str, String)> = stdout
@@ -1007,80 +999,63 @@ pub fn one_click_auto_setup(
                 .collect();
             for kw in ["7195dw", "dcp-l2550", "dcp-l2530", "brlaser", "brother"] {
                 if let Some((id, _)) = lines.iter().find(|(_, full)| full.contains(kw)) {
-                    model_id = (*id).to_string();
+                    vendor_model = Some((*id).to_string());
                     break;
                 }
             }
         }
 
+        let bundled_ppd = resources_dir
+            .map(|d| d.join("brother-dcp7195dw-pcl.ppd"))
+            .filter(|p| p.is_file());
+
+        let (selected_ppd, model_id, driver_desc) = if let Some(vm) = vendor_model {
+            (None, vm.clone(), format!("Brother 官方驱动 ({vm})"))
+        } else if let Some(ppd) = bundled_ppd {
+            (
+                Some(ppd),
+                "drv:///sample.drv/generpcl.ppd".to_string(),
+                "内置双面 PCL 驱动 (A4 / 600dpi / 支持双面)".to_string(),
+            )
+        } else {
+            (
+                None,
+                "drv:///sample.drv/generpcl.ppd".to_string(),
+                "Generic PCL (drv:///sample.drv/generpcl.ppd)".to_string(),
+            )
+        };
+
         let uri = format!("socket://127.0.0.1:{local_port}");
         let display_desc = "Brother DCP-7195DW (远程)";
-        let ipp_args = build_macos_ipp_lpadmin_args(&queue_name, local_ipp_port, display_desc);
-        let fallback_args = build_macos_lpadmin_args(&queue_name, &uri, display_desc, &model_id);
-        let is_generic_pcl = model_id.contains("generpcl.ppd");
+        let lp_args = build_macos_lpadmin_args(
+            &queue_name,
+            &uri,
+            display_desc,
+            selected_ppd.as_deref(),
+            &model_id,
+        );
 
-        // Remove stale queue first so macOS NSPrintPanel drops any cached PPD without duplex
+        // Always clear any stuck jobs & remove stale queue (e.g. old IPP/PPD cache) first
+        let _ = Command::new("cancel").args(["-a", &queue_name]).output();
         let _ = Command::new("lpadmin").args(["-x", &queue_name]).output();
 
-        // 1. Prefer native IPP Everywhere / AirPrint (auto-discovers real Brother duplex/A4/URF capabilities)
-        let mut used_ipp = false;
-        let mut ok = false;
-        if local_ipp_port > 0 {
-            if let Ok(o) = Command::new("lpadmin").args(&ipp_args).output() {
-                if o.status.success() {
-                    used_ipp = true;
-                    ok = true;
-                }
-            }
-        }
-
-        // 2. Fallback to raw socket 9100 + two-step lpadmin so PPD DefaultOption1=True is persisted
-        if !ok {
-            if let Ok(o) = Command::new("lpadmin").args(&fallback_args).output() {
-                if o.status.success() {
-                    let mut opt_args = vec!["-p", &queue_name, "-o", "PageSize=A4"];
-                    if is_generic_pcl {
-                        opt_args.extend(["-o", "Option1=True", "-o", "Resolution=600dpi", "-o", "Duplex=None"]);
-                    }
-                    let _ = Command::new("lpadmin").args(&opt_args).output();
-                    ok = true;
-                }
-            }
-        }
+        let direct = Command::new("lpadmin").args(&lp_args).output();
+        let ok = matches!(direct, Ok(o) if o.status.success());
 
         if !ok {
             #[cfg(target_os = "macos")]
             {
-                let quote_vec = |v: &[String]| -> String {
-                    v.iter()
-                        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
-                let ipp_cmd = quote_vec(&ipp_args);
-                let fb_cmd = quote_vec(&fallback_args);
-                let fb_opts = if is_generic_pcl {
-                    "-o PageSize=A4 -o Option1=True -o Resolution=600dpi -o Duplex=None"
-                } else {
-                    "-o PageSize=A4"
-                };
+                let quoted_args = lp_args
+                    .iter()
+                    .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 let shell_cmd = format!(
-                    "lpadmin -x '{queue_name}' 2>/dev/null || true; \
-                     if lpadmin {ipp_cmd}; then \
-                       cupsaccept '{queue_name}' && cupsenable '{queue_name}'; \
-                     else \
-                       lpadmin {fb_cmd} && lpadmin -p '{queue_name}' {fb_opts} && cupsaccept '{queue_name}' && cupsenable '{queue_name}'; \
-                     fi"
+                    "cancel -a '{queue_name}' 2>/dev/null || true; \
+                     lpadmin -x '{queue_name}' 2>/dev/null || true; \
+                     lpadmin {quoted_args} && cupsaccept '{queue_name}' && cupsenable '{queue_name}'"
                 );
                 imp::run_macos_admin_shell(&shell_cmd)?;
-                // Inspect resulting device URI to report accurate driver mode
-                if let Ok(v) = Command::new("lpstat")
-                    .env("LC_ALL", "C")
-                    .args(["-v", &queue_name])
-                    .output()
-                {
-                    used_ipp = String::from_utf8_lossy(&v.stdout).contains("ipp://");
-                }
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -1091,15 +1066,9 @@ pub fn one_click_auto_setup(
             let _ = Command::new("cupsenable").arg(&queue_name).output();
         }
 
-        if used_ipp {
-            Ok(format!(
-                "已自动配置 macOS 原生 AirPrint/IPP 打印机「{display_desc}」（支持自动双面与 A4）"
-            ))
-        } else {
-            Ok(format!(
-                "已自动配置 macOS 打印机「{display_desc}」（队列：{queue_name}，驱动：{model_id}）"
-            ))
-        }
+        Ok(format!(
+            "已自动配置 macOS 打印机「{display_desc}」（{driver_desc}）"
+        ))
     }
 }
 
@@ -1309,22 +1278,37 @@ active  alice   42      2026 年度合同.pdf                184320 bytes
     }
 
     #[test]
-    fn builds_macos_native_ipp_and_fallback_args() {
-        let ipp = build_macos_ipp_lpadmin_args(
+    fn builds_macos_socket_ppd_and_fallback_args() {
+        let ppd_args = build_macos_lpadmin_args(
             "Brother_DCP7195DW_Remote",
-            19631,
+            "socket://127.0.0.1:19100",
             "Brother DCP-7195DW (远程)",
+            Some(std::path::Path::new("/Applications/PrinterRelay.app/Contents/Resources/resources/brother-dcp7195dw-pcl.ppd")),
+            "drv:///sample.drv/generpcl.ppd",
         );
-        assert!(ipp.contains(&"ipp://127.0.0.1:19631/ipp/print".to_string()));
-        assert!(ipp.contains(&"everywhere".to_string()));
+        assert!(ppd_args.contains(&"-P".to_string()));
+        assert!(ppd_args.contains(&"socket://127.0.0.1:19100".to_string()));
+        assert!(ppd_args.contains(&"PageSize=A4".to_string()));
 
         let fallback = build_macos_lpadmin_args(
             "Brother_DCP7195DW_Remote",
             "socket://127.0.0.1:19100",
             "Brother DCP-7195DW (远程)",
+            None,
             "drv:///sample.drv/generpcl.ppd",
         );
-        assert!(fallback.contains(&"socket://127.0.0.1:19100".to_string()));
+        assert!(fallback.contains(&"-m".to_string()));
         assert!(fallback.contains(&"drv:///sample.drv/generpcl.ppd".to_string()));
+    }
+
+    #[test]
+    fn fetch_windows_driver_future_stays_small_on_stack() {
+        let cfg = crate::config::AppConfig::default();
+        let fut = fetch_windows_driver_zip(&cfg);
+        let sz = std::mem::size_of_val(&fut);
+        assert!(
+            sz < 4096,
+            "fetch_windows_driver_zip future too large ({sz} bytes), risks Windows 0xc00000fd stack overflow"
+        );
     }
 }

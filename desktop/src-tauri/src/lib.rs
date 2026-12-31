@@ -339,7 +339,7 @@ async fn one_click_setup_printer(
             if already_installed {
                 None
             } else {
-                match win_spooler::fetch_windows_driver_zip(&cfg_snapshot).await {
+                match Box::pin(win_spooler::fetch_windows_driver_zip(&cfg_snapshot)).await {
                     Ok(path) => path,
                     Err(err) => {
                         eprintln!("[warn] fetch windows driver from Linux relay failed, falling back: {err}");
@@ -435,7 +435,7 @@ fn get_app_version() -> String {
 
 #[tauri::command]
 async fn check_for_update() -> Result<updater::UpdateCheckResult, String> {
-    updater::check_github_release().await
+    Box::pin(updater::check_github_release()).await
 }
 
 #[tauri::command]
@@ -446,7 +446,7 @@ async fn install_github_update(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let proxy = state.config.read().unwrap().github_proxy.clone();
-    updater::download_and_launch_update(&app, &download_url, &asset_name, &proxy).await
+    Box::pin(updater::download_and_launch_update(&app, &download_url, &asset_name, &proxy)).await
 }
 
 #[tauri::command]

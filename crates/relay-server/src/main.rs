@@ -506,7 +506,7 @@ async fn proxy_with_byte_counter(
 
     let c2u = async {
         let mut total = 0u64;
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = vec![0u8; 16 * 1024];
         loop {
             match cr.read(&mut buf).await {
                 Ok(0) => break,
@@ -527,7 +527,7 @@ async fn proxy_with_byte_counter(
     };
 
     let u2c = async {
-        let mut buf = [0u8; 16 * 1024];
+        let mut buf = vec![0u8; 16 * 1024];
         loop {
             match ur.read(&mut buf).await {
                 Ok(0) => break,

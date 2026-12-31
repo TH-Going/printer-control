@@ -85,6 +85,10 @@ jobs:
             cp desktop/src-tauri/resources/defaults.example.toml desktop/src-tauri/resources/defaults.toml
           fi
 
+      - name: Validate bundled macOS duplex PPD with cupstestppd
+        shell: bash
+        run: cupstestppd -W translations desktop/src-tauri/resources/brother-dcp7195dw-pcl.ppd
+
       - name: Install frontend dependencies
         working-directory: desktop
         run: npm ci

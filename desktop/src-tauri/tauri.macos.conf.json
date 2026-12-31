@@ -3,7 +3,8 @@
   "bundle": {
     "targets": ["dmg", "app"],
     "resources": {
-      "resources/defaults.toml": "resources/defaults.toml"
+      "resources/defaults.toml": "resources/defaults.toml",
+      "resources/brother-dcp7195dw-pcl.ppd": "resources/brother-dcp7195dw-pcl.ppd"
     },
     "macOS": {
       "minimumSystemVersion": "11.0"

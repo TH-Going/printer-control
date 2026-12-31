@@ -424,20 +424,79 @@ pub async fn download_and_launch_update(
             },
         );
 
-        launch_downloaded_installer(&out_path)?;
+        let path_for_launch = out_path.clone();
+        tokio::task::spawn_blocking(move || launch_downloaded_installer(&path_for_launch))
+            .await
+            .map_err(|e| format!("拉起安装程序失败: {e}"))??;
 
-        // On Windows NSIS installs over the running exe, so exit current app shortly after launching setup
+        // Exit current app shortly after spawning detached updater script so NSIS /S can cleanly overwrite the exe
         #[cfg(windows)]
         {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(900)).await;
+                tokio::time::sleep(Duration::from_millis(350)).await;
                 app_handle.exit(0);
             });
         }
 
         Ok(out_path.display().to_string())
     }
+}
+
+/// Build a detached PowerShell silent-upgrade script for Windows NSIS installers (`/S`).
+/// Waits for current process exit, runs NSIS silently without uninstall/wizard prompts,
+/// cleans up the temp installer, and auto-relaunches the updated app.
+pub fn build_windows_silent_upgrade_script(
+    old_pid: u32,
+    installer_path: &std::path::Path,
+    relaunch_exe: &std::path::Path,
+) -> String {
+    let inst = installer_path.to_string_lossy().replace('\'', "''");
+    let exe = relaunch_exe.to_string_lossy().replace('\'', "''");
+    format!(
+        "$ErrorActionPreference='SilentlyContinue'; \
+         for ($i=0; $i -lt 40; $i++) {{ if (-not (Get-Process -Id {old_pid} -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 200 }}; \
+         $p = Start-Process -FilePath '{inst}' -ArgumentList '/S' -Wait -PassThru; \
+         Remove-Item -Path '{inst}' -Force -ErrorAction SilentlyContinue; \
+         Start-Sleep -Milliseconds 500; \
+         $target = '{exe}'; \
+         if (-not (Test-Path $target)) {{ $target = Join-Path $env:ProgramFiles 'PrinterRelay\\printer-relay-desktop.exe' }}; \
+         if (Test-Path $target) {{ \
+           $alreadyRunning = Get-Process -Name 'printer-relay-desktop' -ErrorAction SilentlyContinue; \
+           if (-not $alreadyRunning) {{ Start-Process -FilePath $target }} \
+         }}"
+    )
+}
+
+#[cfg(windows)]
+fn encode_ps_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
 }
 
 /// Shell single-quote helper for safe macOS shell invocation.
@@ -692,9 +751,36 @@ fn install_macos_dmg_and_schedule_relaunch(
 fn launch_downloaded_installer(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new(path)
-            .spawn()
-            .map_err(|e| format!("启动新版本安装包失败: {e}"))?;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let pid = std::process::id();
+        let current_exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\PrinterRelay\printer-relay-desktop.exe"));
+        let script = build_windows_silent_upgrade_script(pid, path, &current_exe);
+        let encoded = encode_ps_utf16le_base64(&script);
+
+        // Elevate once (if needed) so silent NSIS `/S` installs cleanly into Program Files without wizard prompts.
+        // Wait only for the UAC handoff (not for NSIS completion) so cancelling UAC aborts cleanly without exiting the app.
+        let launcher = format!(
+            "try {{ Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}'); exit 0 }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1223 }}"
+        );
+        let out = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-Command", &launcher])
+            .output()
+            .map_err(|e| format!("启动静默更新程序失败: {e}"))?;
+        if !out.status.success() {
+            if out.status.code() == Some(1223) {
+                return Err("已取消管理员授权，未执行覆盖更新".to_string());
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "启动静默更新程序失败".to_string()
+            } else {
+                format!("启动静默更新程序失败：{err}")
+            });
+        }
         Ok(())
     }
     #[cfg(not(windows))]
@@ -830,5 +916,14 @@ mod tests {
         assert!(script.contains("xattr -cr \"$TARGET\""));
         assert!(script.contains("open -n \"$TARGET\""));
         assert!(script.contains("mv \"$BACKUP\" \"$TARGET\""));
+
+        let win_script = build_windows_silent_upgrade_script(
+            9999,
+            std::path::Path::new(r"C:\Temp\PrinterRelay_0.2.3_x64-setup.exe"),
+            std::path::Path::new(r"C:\Program Files\PrinterRelay\printer-relay-desktop.exe"),
+        );
+        assert!(win_script.contains("Get-Process -Id 9999"));
+        assert!(win_script.contains("-ArgumentList '/S'"));
+        assert!(win_script.contains("Start-Process -FilePath $target"));
     }
 }

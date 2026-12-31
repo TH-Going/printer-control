@@ -179,7 +179,7 @@ async fn fetch_printer_http_page(cfg: &AppConfig, path: &str) -> Result<String, 
         .map_err(|e| format!("请求打印机状态页失败: {e}"))?;
 
     let mut raw = Vec::with_capacity(8192);
-    let mut chunk = [0u8; 4096];
+    let mut chunk = vec![0u8; 4096];
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());

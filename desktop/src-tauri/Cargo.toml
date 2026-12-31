@@ -2,7 +2,7 @@
 
 [package]
 name = "printer-relay-desktop"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 description = "Windows ultra-light print relay client & queue manager"
 
