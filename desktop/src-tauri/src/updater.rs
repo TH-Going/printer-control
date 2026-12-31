@@ -141,19 +141,118 @@ fn build_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
+/// Extract tag name from GitHub `/releases/latest` 302 `Location` header (e.g. `.../releases/tag/v0.2.0`).
+fn parse_tag_from_redirect_location(location: &str) -> Option<String> {
+    let idx = location.find("/releases/tag/")?;
+    let tail = &location[idx + "/releases/tag/".len()..];
+    let tag = tail.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+/// Expected standard Tauri release asset filename for fallback when GitHub REST API is rate-limited.
+fn expected_asset_name_for_platform(version_clean: &str, os: &str, arch: &str) -> Option<String> {
+    if os == "windows" {
+        Some(format!("PrinterRelay_{version_clean}_x64-setup.exe"))
+    } else if os == "macos" {
+        if arch == "aarch64" {
+            Some(format!("PrinterRelay_{version_clean}_aarch64.dmg"))
+        } else {
+            Some(format!("PrinterRelay_{version_clean}_x64.dmg"))
+        }
+    } else {
+        None
+    }
+}
+
+/// Rate-limit-free fallback: follow single 302 redirect on `github.com/<repo>/releases/latest`.
+async fn check_github_release_via_redirect(repo_url: &str) -> Result<UpdateCheckResult, String> {
+    let no_redir = reqwest::Client::builder()
+        .user_agent(format!("PrinterRelay/{CURRENT_VERSION}"))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+
+    let latest_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+    let resp = no_redir
+        .get(&latest_url)
+        .send()
+        .await
+        .map_err(|e| format!("无法连接 GitHub 检查更新：{e}"))?;
+
+    let loc = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let Some(tag_name) = parse_tag_from_redirect_location(loc) else {
+        return Ok(UpdateCheckResult {
+            has_update: false,
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: CURRENT_VERSION.to_string(),
+            release_name: "尚无已发布的 Release".to_string(),
+            release_notes: String::new(),
+            published_at: String::new(),
+            html_url: repo_url.to_string(),
+            asset_name: None,
+            asset_size: None,
+            download_url: None,
+            repo_url: repo_url.to_string(),
+        });
+    };
+
+    let latest_clean = tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(CURRENT_VERSION, &tag_name);
+    let asset_name =
+        expected_asset_name_for_platform(&latest_clean, std::env::consts::OS, std::env::consts::ARCH);
+    let download_url = asset_name.as_ref().map(|name| {
+        format!("https://github.com/{GITHUB_REPO}/releases/download/{tag_name}/{name}")
+    });
+    let html_url = format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}");
+
+    Ok(UpdateCheckResult {
+        has_update,
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: latest_clean,
+        release_name: tag_name,
+        release_notes: String::new(),
+        published_at: String::new(),
+        html_url,
+        asset_name,
+        asset_size: None,
+        download_url,
+        repo_url: repo_url.to_string(),
+    })
+}
+
 /// Query GitHub Releases `/latest` for `TH-Going/printer-control`.
+/// Automatically falls back to the rate-limit-free web redirect endpoint if GitHub API returns 403/429.
 pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
     let client = build_http_client()?;
     let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let repo_url = format!("https://github.com/{GITHUB_REPO}/releases");
 
-    let resp = client
+    let api_resp = client
         .get(&api_url)
         .header("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(12))
         .send()
-        .await
-        .map_err(|e| format!("无法连接 GitHub 检查更新：{e}"))?;
+        .await;
+
+    let resp = match api_resp {
+        Ok(r) => r,
+        Err(api_err) => {
+            return check_github_release_via_redirect(&repo_url)
+                .await
+                .map_err(|_| format!("无法连接 GitHub 检查更新：{api_err}"));
+        }
+    };
 
     if resp.status().as_u16() == 404 {
         return Ok(UpdateCheckResult {
@@ -172,7 +271,11 @@ pub async fn check_github_release() -> Result<UpdateCheckResult, String> {
     }
 
     if !resp.status().is_success() {
-        return Err(format!("GitHub API 返回异常状态码：HTTP {}", resp.status().as_u16()));
+        let code = resp.status().as_u16();
+        if let Ok(fallback) = check_github_release_via_redirect(&repo_url).await {
+            return Ok(fallback);
+        }
+        return Err(format!("GitHub API 返回异常状态码：HTTP {code}"));
     }
 
     let rel: GithubRelease = resp
@@ -399,6 +502,35 @@ mod tests {
         assert_eq!(
             apply_github_proxy("https://github.com/a/b.exe", "https://gh-proxy.com/"),
             "https://gh-proxy.com/https://github.com/a/b.exe"
+        );
+    }
+
+    #[test]
+    fn parses_redirect_tag_and_builds_fallback_asset_name() {
+        assert_eq!(
+            parse_tag_from_redirect_location(
+                "https://github.com/TH-Going/printer-control/releases/tag/v0.2.0"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            parse_tag_from_redirect_location(
+                "https://github.com/TH-Going/printer-control/releases"
+            ),
+            None
+        );
+        assert_eq!(
+            expected_asset_name_for_platform("0.2.0", "windows", "x86_64").as_deref(),
+            Some("PrinterRelay_0.2.0_x64-setup.exe")
+        );
+        assert_eq!(
+            expected_asset_name_for_platform("0.2.0", "macos", "aarch64").as_deref(),
+            Some("PrinterRelay_0.2.0_aarch64.dmg")
+        );
+        assert_eq!(
+            expected_asset_name_for_platform("0.2.0", "macos", "x86_64").as_deref(),
+            Some("PrinterRelay_0.2.0_x64.dmg")
         );
     }
 }
