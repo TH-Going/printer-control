@@ -111,7 +111,7 @@ impl ForwarderRuntime {
         }
     }
 
-    /// Start or hot-restart both local 127.0.0.1 listeners according to current config.
+    /// Start or hot-restart local 127.0.0.1 listeners (Raw 19100, HTTP 18080, IPP 19631) according to current config.
     pub fn restart(self: &Arc<Self>) {
         // Stop any previous listener loops first
         if let Some(prev) = self.stop_tx.lock().unwrap().take() {
@@ -127,9 +127,15 @@ impl ForwarderRuntime {
         });
 
         let rt_http = self.clone();
-        let rx_http = rx;
+        let rx_http = rx.clone();
         tauri::async_runtime::spawn(async move {
             rt_http.run_http_listener(rx_http).await;
+        });
+
+        let rt_ipp = self.clone();
+        let rx_ipp = rx;
+        tauri::async_runtime::spawn(async move {
+            rt_ipp.run_ipp_listener(rx_ipp).await;
         });
     }
 
@@ -381,5 +387,91 @@ impl ForwarderRuntime {
             }
         }
         self.http_listening.store(false, Ordering::Relaxed);
+    }
+
+    async fn run_ipp_listener(self: Arc<Self>, mut stop_rx: watch::Receiver<bool>) {
+        let port = self.config.read().unwrap().local_ipp_port;
+        if port == 0 {
+            return;
+        }
+        let bind_addr = format!("127.0.0.1:{port}");
+        let listener = match TcpListener::bind(&bind_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("[warn] 无法监听本地 IPP 转发端口 {bind_addr}: {err}");
+                return;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    match accept_res {
+                        Ok((local, _)) => {
+                            let this = self.clone();
+                            tauri::async_runtime::spawn(async move {
+                                this.handle_ipp_stream(local).await;
+                            });
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_ipp_stream(self: Arc<Self>, mut local: TcpStream) {
+        let cfg = self.config.read().unwrap().clone();
+        let _ = local.set_nodelay(true);
+        let started = Instant::now();
+
+        let Ok(mut remote) = open_relay_channel(&cfg, Channel::Ipp).await else {
+            let body = "Relay IPP Proxy Error";
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = local.write_all(resp.as_bytes()).await;
+            return;
+        };
+
+        if let Ok((sent, _recv)) = tokio::io::copy_bidirectional(&mut local, &mut remote).await {
+            // Only log real print payloads (>16 KB) so lightweight IPP attribute polls do not clutter history
+            if sent > 16 * 1024 {
+                let doc_name = if !cfg.printer_name.is_empty() {
+                    let pname = cfg.printer_name.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let q = win_spooler::get_queue_snapshot(&pname);
+                        q.jobs
+                            .iter()
+                            .find(|j| j.is_printing)
+                            .or_else(|| q.jobs.first())
+                            .map(|j| j.document_name.clone())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "IPP/AirPrint 打印任务".to_string())
+                } else {
+                    "IPP/AirPrint 打印任务".to_string()
+                };
+                self.finish_transfer(
+                    doc_name,
+                    cfg.printer_name,
+                    sent,
+                    started.elapsed().as_millis() as u64,
+                    "completed",
+                    None,
+                );
+            }
+        }
     }
 }

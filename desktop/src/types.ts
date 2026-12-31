@@ -17,6 +17,7 @@ export interface AppConfig {
   token: string;
   local_print_port: number;
   local_http_port: number;
+  local_ipp_port?: number;
   printer_name: string;
   poll_interval_secs: number;
   minimize_to_tray: boolean;
@@ -42,7 +43,7 @@ export interface UpdateDownloadProgress {
   downloaded: number;
   total: number;
   percent: number;
-  stage: 'connecting' | 'downloading' | 'launching' | string;
+  stage: 'connecting' | 'downloading' | 'installing' | 'launching' | string;
 }
 
 export interface RelayTelemetry {

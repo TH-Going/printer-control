@@ -215,6 +215,7 @@ async fn save_app_config(
 
     if old.local_print_port != new_config.local_print_port
         || old.local_http_port != new_config.local_http_port
+        || old.local_ipp_port != new_config.local_ipp_port
     {
         state.forwarder.restart();
     }
@@ -354,10 +355,12 @@ async fn one_click_setup_printer(
     };
 
     let port = cfg_snapshot.local_print_port;
+    let ipp_port = cfg_snapshot.local_ipp_port;
     let target_clone = target_name.clone();
     let msg = tokio::task::spawn_blocking(move || {
         win_spooler::one_click_auto_setup(
             port,
+            ipp_port,
             &target_clone,
             res_dir.as_deref(),
             driver_zip.as_deref(),

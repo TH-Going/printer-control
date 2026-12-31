@@ -337,7 +337,7 @@ export const App: React.FC = () => {
     setDownloadProgress({ downloaded: 0, total: updateInfo.asset_size ?? 0, percent: 0, stage: 'connecting' });
     try {
       await desktopApi.installGithubUpdate(updateInfo.download_url, updateInfo.asset_name);
-      message.success('已启动新版本安装程序');
+      message.success('更新安装完成，正在启动新版本...');
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setUpdateError(msg);
@@ -887,9 +887,11 @@ export const App: React.FC = () => {
                   <span>
                     {downloadProgress.stage === 'connecting'
                       ? '正在连接 GitHub...'
-                      : downloadProgress.stage === 'launching'
-                        ? '下载完成，正在启动安装程序...'
-                        : '正在下载安装包'}
+                      : downloadProgress.stage === 'installing'
+                        ? '正在解压并覆盖安装新版本...'
+                        : downloadProgress.stage === 'launching'
+                          ? '安装完成，正在重启到新版本...'
+                          : '正在下载安装包'}
                   </span>
                   <span>
                     {downloadProgress.total > 0

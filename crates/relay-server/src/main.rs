@@ -26,6 +26,7 @@ pub struct ServerConfig {
     pub printer_ip: String,
     pub print_port: u16,
     pub http_port: u16,
+    pub ipp_port: u16,
     pub bind_source_ip: Option<String>,
     pub connect_timeout_ms: u64,
     /// Optional path to hosted Windows driver zip (streamed on demand over PCR1 channel 0x05).
@@ -40,6 +41,7 @@ impl Default for ServerConfig {
             printer_ip: "192.168.0.221".to_string(),
             print_port: 9100,
             http_port: 80,
+            ipp_port: 631,
             bind_source_ip: None,
             connect_timeout_ms: 5000,
             windows_driver_zip: None,
@@ -101,6 +103,11 @@ impl ServerConfig {
                 cfg.http_port = p;
             }
         }
+        if let Ok(v) = env::var("PRINTER_IPP_PORT") {
+            if let Ok(p) = v.trim().parse::<u16>() {
+                cfg.ipp_port = p;
+            }
+        }
         if let Ok(v) = env::var("BIND_SOURCE_IP") {
             let trimmed = v.trim();
             cfg.bind_source_ip = if trimmed.is_empty() {
@@ -154,6 +161,12 @@ impl ServerConfig {
                         .map_err(|_| "无效的 --http-port 端口号".to_string())?;
                     i += 2;
                 }
+                "--ipp-port" if i + 1 < args.len() => {
+                    cfg.ipp_port = args[i + 1]
+                        .parse()
+                        .map_err(|_| "无效的 --ipp-port 端口号".to_string())?;
+                    i += 2;
+                }
                 "--bind-source-ip" if i + 1 < args.len() => {
                     let v = args[i + 1].trim();
                     cfg.bind_source_ip = if v.is_empty() {
@@ -202,6 +215,7 @@ fn print_usage() {
          --printer-ip <IP>          目标打印机 IP (默认: 192.168.0.221, 环境变量: PRINTER_IP)\n  \
          --print-port <PORT>        打印机 Raw 端口 (默认: 9100, 环境变量: PRINTER_PRINT_PORT)\n  \
          --http-port <PORT>         打印机 Web 状态端口 (默认: 80, 环境变量: PRINTER_HTTP_PORT)\n  \
+         --ipp-port <PORT>          打印机 IPP/AirPrint 端口 (默认: 631, 环境变量: PRINTER_IPP_PORT)\n  \
          --bind-source-ip <IP>      可选：显式绑定的出站源 IP (方案 B, 如 192.168.0.252, 环境变量: BIND_SOURCE_IP)\n  \
          --windows-driver-zip <PATH> 可选：托管给 Windows 客户端按需拉取的原厂驱动 ZIP (环境变量: WINDOWS_DRIVER_ZIP)\n"
     );
@@ -454,6 +468,30 @@ async fn handle_client(mut client: TcpStream, peer: SocketAddr, state: Arc<Relay
                 }
             }
         }
+        Channel::Ipp => {
+            let target = SocketAddr::new(state.printer_ip, state.config.ipp_port);
+            let connect_timeout = Duration::from_millis(state.config.connect_timeout_ms);
+            let upstream = match connect_upstream(target, state.bind_source_ip, connect_timeout).await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("[error] {peer} failed to connect ipp upstream {target}: {err}");
+                    let _ =
+                        write_handshake_status(&mut client, HandshakeStatus::UpstreamUnreachable)
+                            .await;
+                    return;
+                }
+            };
+
+            if write_handshake_status(&mut client, HandshakeStatus::Ok)
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            let _ = proxy_with_byte_counter(client, upstream, None).await;
+        }
     }
 }
 
@@ -512,11 +550,12 @@ pub async fn run_server(listener: TcpListener, config: ServerConfig) -> Result<(
     let state = Arc::new(RelayState::new(config)?);
     let local_addr = listener.local_addr().map_err(|e| e.to_string())?;
     eprintln!(
-        "[printer-relay-server] listening on {} -> printer {}:{} (http :{}, bind_src={:?}, auth={}, win_driver={})",
+        "[printer-relay-server] listening on {} -> printer {}:{} (http :{}, ipp :{}, bind_src={:?}, auth={}, win_driver={})",
         local_addr,
         state.config.printer_ip,
         state.config.print_port,
         state.config.http_port,
+        state.config.ipp_port,
         state.config.bind_source_ip,
         if state.config.token.is_empty() { "open" } else { "token" },
         state.has_windows_driver()
@@ -589,6 +628,7 @@ mod tests {
             printer_ip: "127.0.0.1".to_string(),
             print_port,
             http_port,
+            ipp_port: http_port,
             bind_source_ip: None,
             connect_timeout_ms: 2000,
             windows_driver_zip,
@@ -756,6 +796,7 @@ mod tests {
             printer_ip: "127.0.0.1".to_string(),
             print_port: 1,
             http_port: 1,
+            ipp_port: 1,
             bind_source_ip: None,
             connect_timeout_ms: 2000,
             windows_driver_zip: None,

@@ -21,6 +21,8 @@ pub struct AppConfig {
     pub local_print_port: u16,
     /// Local loopback HTTP proxy port to open Brother printer admin page in browser.
     pub local_http_port: u16,
+    /// Local loopback IPP/AirPrint proxy port (forwarded to printer port 631 for native macOS duplex).
+    pub local_ipp_port: u16,
     /// Associated local printer name (Windows display name / macOS CUPS queue name).
     pub printer_name: String,
     /// Status polling interval in seconds when window is visible.
@@ -42,6 +44,7 @@ impl Default for AppConfig {
             token: String::new(),
             local_print_port: 19100,
             local_http_port: 18080,
+            local_ipp_port: 19631,
             printer_name: DEFAULT_PRINTER_NAME.to_string(),
             poll_interval_secs: 5,
             minimize_to_tray: true,

@@ -385,31 +385,310 @@ pub async fn download_and_launch_update(
         .map_err(|e| format!("保存安装文件失败: {e}"))?;
     drop(file);
 
-    let _ = app.emit(
-        "update-download-progress",
-        UpdateDownloadProgress {
-            downloaded,
-            total: if total > 0 { total } else { downloaded },
-            percent: 100,
-            stage: "launching".to_string(),
-        },
-    );
-
-    launch_downloaded_installer(&out_path)?;
-
-    // On Windows NSIS installs over the running exe, so exit current app shortly after launching setup
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
     {
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateDownloadProgress {
+                downloaded,
+                total: if total > 0 { total } else { downloaded },
+                percent: 100,
+                stage: "installing".to_string(),
+            },
+        );
+        let dmg_for_task = out_path.clone();
+        let app_for_emit = app.clone();
+        let target_installed = tokio::task::spawn_blocking(move || {
+            install_macos_dmg_and_schedule_relaunch(&dmg_for_task, &app_for_emit, downloaded, total)
+        })
+        .await
+        .map_err(|e| format!("安装线程异常: {e}"))??;
+
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(900)).await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
             app_handle.exit(0);
         });
+        return Ok(target_installed);
     }
 
-    Ok(out_path.display().to_string())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateDownloadProgress {
+                downloaded,
+                total: if total > 0 { total } else { downloaded },
+                percent: 100,
+                stage: "launching".to_string(),
+            },
+        );
+
+        launch_downloaded_installer(&out_path)?;
+
+        // On Windows NSIS installs over the running exe, so exit current app shortly after launching setup
+        #[cfg(windows)]
+        {
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                app_handle.exit(0);
+            });
+        }
+
+        Ok(out_path.display().to_string())
+    }
 }
 
+/// Shell single-quote helper for safe macOS shell invocation.
+pub fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Resolve the macOS `.app` bundle path from an executable path.
+/// Falls back to `/Applications/PrinterRelay.app` when running in dev mode or from a read-only `/Volumes/` mount.
+pub fn resolve_macos_app_bundle_path(exe_path: &std::path::Path) -> PathBuf {
+    let default_target = PathBuf::from("/Applications/PrinterRelay.app");
+    let exe_str = exe_path.to_string_lossy();
+    if exe_str.starts_with("/Volumes/") {
+        return default_target;
+    }
+    for anc in exe_path.ancestors() {
+        if anc
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false)
+        {
+            return anc.to_path_buf();
+        }
+    }
+    default_target
+}
+
+/// Build an atomic macOS `.app` replacement script with automatic rollback on failure and quarantine cleanup.
+pub fn build_macos_replace_shell_script(
+    wait_pid: Option<u32>,
+    staged_app: &std::path::Path,
+    target_app: &std::path::Path,
+    cleanup_dir: &std::path::Path,
+    relaunch: bool,
+) -> String {
+    let staged_q = shell_single_quote(&staged_app.to_string_lossy());
+    let target_q = shell_single_quote(&target_app.to_string_lossy());
+    let backup_q = shell_single_quote(&format!("{}.old", target_app.to_string_lossy()));
+    let cleanup_q = shell_single_quote(&cleanup_dir.to_string_lossy());
+
+    let mut script = String::from("set -e\n");
+    if let Some(pid) = wait_pid {
+        script.push_str(&format!(
+            "for _ in $(seq 1 30); do kill -0 {pid} 2>/dev/null || break; sleep 0.2; done\n"
+        ));
+    }
+    script.push_str(&format!(
+        "STAGED={staged_q}\n\
+         TARGET={target_q}\n\
+         BACKUP={backup_q}\n\
+         CLEANUP={cleanup_q}\n\
+         rm -rf \"$BACKUP\"\n\
+         if [ -d \"$TARGET\" ]; then mv \"$TARGET\" \"$BACKUP\"; fi\n\
+         if ! (mv \"$STAGED\" \"$TARGET\" 2>/dev/null || ditto \"$STAGED\" \"$TARGET\"); then\n\
+           rm -rf \"$TARGET\"\n\
+           if [ -d \"$BACKUP\" ]; then mv \"$BACKUP\" \"$TARGET\"; fi\n\
+           exit 1\n\
+         fi\n\
+         xattr -cr \"$TARGET\" 2>/dev/null || true\n\
+         rm -rf \"$BACKUP\" \"$CLEANUP\"\n"
+    ));
+    if relaunch {
+        script.push_str("open -n \"$TARGET\"\n");
+    }
+    script
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dmg_and_schedule_relaunch(
+    dmg_path: &std::path::Path,
+    app: &AppHandle,
+    downloaded: u64,
+    total: u64,
+) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+
+    let pid = std::process::id();
+    let mount_dir = std::env::temp_dir().join(format!("printer-relay-mnt-{pid}"));
+    let stage_root = std::env::temp_dir().join(format!("printer-relay-stage-{pid}"));
+    let _ = std::fs::remove_dir_all(&mount_dir);
+    let _ = std::fs::remove_dir_all(&stage_root);
+    std::fs::create_dir_all(&mount_dir).map_err(|e| format!("创建临时挂载目录失败: {e}"))?;
+    std::fs::create_dir_all(&stage_root).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+
+    // Clear quarantine flag on downloaded DMG before attaching to avoid slow Gatekeeper modal
+    let _ = Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(dmg_path)
+        .output();
+
+    let attach = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+        .arg(&mount_dir)
+        .arg(dmg_path)
+        .output()
+        .map_err(|e| format!("挂载新版 DMG 失败: {e}"))?;
+
+    if !attach.status.success() {
+        let _ = std::fs::remove_dir_all(&mount_dir);
+        let _ = std::fs::remove_dir_all(&stage_root);
+        let err = String::from_utf8_lossy(&attach.stderr).trim().to_string();
+        return Err(format!("挂载新版 DMG 失败：{err}"));
+    }
+
+    // Locate *.app inside mounted DMG
+    let src_app = std::fs::read_dir(&mount_dir)
+        .ok()
+        .and_then(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("app"))
+                            .unwrap_or(false)
+                })
+        });
+
+    let Some(src_app) = src_app else {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&mount_dir)
+            .output();
+        let _ = std::fs::remove_dir_all(&mount_dir);
+        let _ = std::fs::remove_dir_all(&stage_root);
+        return Err("新版 DMG 内未找到 .app 程序包".to_string());
+    };
+
+    let app_name = src_app
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("PrinterRelay.app"));
+    let staged_app = stage_root.join(&app_name);
+
+    let copy_out = Command::new("ditto")
+        .arg(&src_app)
+        .arg(&staged_app)
+        .output()
+        .map_err(|e| format!("解压新版程序包失败: {e}"))?;
+
+    // Always detach DMG and delete downloaded .dmg immediately after staging
+    let _ = Command::new("hdiutil")
+        .args(["detach", "-force"])
+        .arg(&mount_dir)
+        .output();
+    let _ = std::fs::remove_dir_all(&mount_dir);
+    let _ = std::fs::remove_file(dmg_path);
+
+    if !copy_out.status.success() || !staged_app.join("Contents/MacOS").is_dir() {
+        let _ = std::fs::remove_dir_all(&stage_root);
+        let err = String::from_utf8_lossy(&copy_out.stderr).trim().to_string();
+        return Err(format!("复制新版程序失败：{err}"));
+    }
+
+    let _ = Command::new("xattr").args(["-cr"]).arg(&staged_app).output();
+
+    let target_app = std::env::current_exe()
+        .map(|p| resolve_macos_app_bundle_path(&p))
+        .unwrap_or_else(|_| PathBuf::from("/Applications/PrinterRelay.app"));
+
+    // Probe real write permission on target parent directory (and existing target if present)
+    let parent_dir = target_app
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("/Applications"));
+    let probe_file = parent_dir.join(format!(".printer-relay-write-probe-{pid}"));
+    let can_write_directly = std::fs::write(&probe_file, b"ok")
+        .map(|_| {
+            let _ = std::fs::remove_file(&probe_file);
+            true
+        })
+        .unwrap_or(false)
+        && (!target_app.exists() || {
+            let target_probe = target_app.join(format!(".printer-relay-probe-{pid}"));
+            std::fs::write(&target_probe, b"ok")
+                .map(|_| {
+                    let _ = std::fs::remove_file(&target_probe);
+                    true
+                })
+                .unwrap_or(false)
+        });
+
+    if can_write_directly {
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateDownloadProgress {
+                downloaded,
+                total: if total > 0 { total } else { downloaded },
+                percent: 100,
+                stage: "launching".to_string(),
+            },
+        );
+        let bg_script =
+            build_macos_replace_shell_script(Some(pid), &staged_app, &target_app, &stage_root, true);
+        Command::new("sh")
+            .args(["-c", &bg_script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动后台更新脚本失败: {e}"))?;
+        Ok(target_app.display().to_string())
+    } else {
+        // Need administrator privileges to replace /Applications/PrinterRelay.app
+        let admin_script =
+            build_macos_replace_shell_script(None, &staged_app, &target_app, &stage_root, false);
+        let script_file = stage_root.join("apply-update.sh");
+        std::fs::write(&script_file, &admin_script)
+            .map_err(|e| format!("写入临时更新脚本失败: {e}"))?;
+        let run_cmd = format!("sh {}", shell_single_quote(&script_file.to_string_lossy()));
+        let escaped = run_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+        let osa = format!("do shell script \"{escaped}\" with administrator privileges");
+        let osa_out = Command::new("osascript")
+            .args(["-e", &osa])
+            .output()
+            .map_err(|e| format!("拉起 macOS 管理员授权失败: {e}"))?;
+        if !osa_out.status.success() {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            let err = String::from_utf8_lossy(&osa_out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "已取消管理员授权，未能替换旧版应用".to_string()
+            } else {
+                format!("覆盖安装失败：{err}")
+            });
+        }
+
+        let _ = app.emit(
+            "update-download-progress",
+            UpdateDownloadProgress {
+                downloaded,
+                total: if total > 0 { total } else { downloaded },
+                percent: 100,
+                stage: "launching".to_string(),
+            },
+        );
+        let relaunch_cmd = format!(
+            "sleep 0.6 && open -n {}",
+            shell_single_quote(&target_app.to_string_lossy())
+        );
+        let _ = Command::new("sh")
+            .args(["-c", &relaunch_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        Ok(target_app.display().to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 fn launch_downloaded_installer(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -418,15 +697,7 @@ fn launch_downloaded_installer(path: &std::path::Path) -> Result<(), String> {
             .map_err(|e| format!("启动新版本安装包失败: {e}"))?;
         Ok(())
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(path)
-            .spawn()
-            .map_err(|e| format!("打开新版 DMG 失败: {e}"))?;
-        Ok(())
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[cfg(not(windows))]
     {
         std::process::Command::new("xdg-open")
             .arg(path)
@@ -532,5 +803,32 @@ mod tests {
             expected_asset_name_for_platform("0.2.0", "macos", "x86_64").as_deref(),
             Some("PrinterRelay_0.2.0_x64.dmg")
         );
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_and_builds_safe_replace_script() {
+        assert_eq!(
+            resolve_macos_app_bundle_path(std::path::Path::new(
+                "/Applications/PrinterRelay.app/Contents/MacOS/printer-relay-desktop"
+            )),
+            PathBuf::from("/Applications/PrinterRelay.app")
+        );
+        assert_eq!(
+            resolve_macos_app_bundle_path(std::path::Path::new(
+                "/Volumes/PrinterRelay/PrinterRelay.app/Contents/MacOS/printer-relay-desktop"
+            )),
+            PathBuf::from("/Applications/PrinterRelay.app")
+        );
+        let script = build_macos_replace_shell_script(
+            Some(12345),
+            std::path::Path::new("/tmp/stage/PrinterRelay.app"),
+            std::path::Path::new("/Applications/PrinterRelay.app"),
+            std::path::Path::new("/tmp/stage"),
+            true,
+        );
+        assert!(script.contains("kill -0 12345"));
+        assert!(script.contains("xattr -cr \"$TARGET\""));
+        assert!(script.contains("open -n \"$TARGET\""));
+        assert!(script.contains("mv \"$BACKUP\" \"$TARGET\""));
     }
 }

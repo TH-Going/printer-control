@@ -21,6 +21,8 @@ pub enum Channel {
     RelayInfo = 0x04,
     /// Stream hosted Windows signed driver zip directly from Linux relay host.
     WindowsDriver = 0x05,
+    /// IPP/AirPrint stream forwarded to printer port 631 (enables native macOS IPP Everywhere duplex).
+    Ipp = 0x06,
 }
 
 impl Channel {
@@ -31,6 +33,7 @@ impl Channel {
             0x03 => Some(Self::Ping),
             0x04 => Some(Self::RelayInfo),
             0x05 => Some(Self::WindowsDriver),
+            0x06 => Some(Self::Ipp),
             _ => None,
         }
     }

@@ -11,6 +11,7 @@ token = ""
 printer_ip = "192.168.0.221"
 print_port = 9100
 http_port = 80
+ipp_port = 631
 
 # 方案 B：不改动打印机错误网关时，显式绑定同段空闲辅助 IP 作为出站源 IP
 # 宿主机网卡需先挂好该辅助 IP（参见 deploy/printer-relay.service）
